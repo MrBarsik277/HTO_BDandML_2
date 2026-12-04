@@ -1,0 +1,229 @@
+import argparse
+import time
+import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view as swv
+
+F32 = np.float32
+
+def cells(img):
+    B = img.shape[0]
+    return img.reshape(B, 4, 7, 4, 7).transpose(0, 1, 3, 2, 4).reshape(B, 16, 7, 7)
+
+def init_params(H, rng):
+    P = {
+        'W1': rng.normal(0, np.sqrt(2 / 9), (8, 9)), 'b1': np.full(8, 0.05),
+        'W2': rng.normal(0, np.sqrt(2 / 72), (8, 72)), 'b2': np.full(8, 0.05),
+        'W3': rng.normal(0, np.sqrt(2 / 72), (32, 72)), 'b3': np.full(32, 0.05),
+        'Wt': rng.normal(0, np.sqrt(1 / 512), (512, 96)),
+        'A': rng.normal(0, np.sqrt(2 / 96), (96, H)), 'c': np.zeros(H),
+        'B': rng.normal(0, np.sqrt(1 / H), (H, 10)), 'd': np.zeros(10),
+    }
+    return {k: v.astype(F32) for k, v in P.items()}
+
+def forward(P, X, drop=0.0, rng=None, keep_cache=True):
+    B = X.shape[0]
+    N = B * 16
+    x = X.reshape(N, 7, 7)
+    win1 = swv(x, (3, 3), axis=(1, 2)).reshape(N * 25, 9)
+    z1 = win1 @ P['W1'].T + P['b1']
+    a1 = np.maximum(z1, 0)
+    a1c = a1.reshape(N, 5, 5, 8).transpose(0, 3, 1, 2)
+    win2 = swv(a1c, (3, 3), axis=(2, 3)).transpose(0, 2, 3, 1, 4, 5).reshape(N * 9, 72)
+    z2 = win2 @ P['W2'].T + P['b2']
+    a2 = np.maximum(z2, 0)
+    a2f = a2.reshape(N, 3, 3, 8).transpose(0, 3, 1, 2).reshape(N, 72)
+    z3 = a2f @ P['W3'].T + P['b3']
+    f = np.maximum(z3, 0)
+    fcat = f.reshape(B, 512)
+    m = fcat @ P['Wt']
+    zh = m @ P['A'] + P['c']
+    h = np.maximum(zh, 0)
+    mask = None
+    if drop > 0:
+        mask = (rng.random(h.shape) > drop).astype(F32) / F32(1 - drop)
+        h = h * mask
+    logits = h @ P['B'] + P['d']
+    cache = (X, win1, z1, a1, win2, z2, a2, a2f, z3, fcat, m, zh, h, mask) if keep_cache else None
+    return logits, cache
+
+
+def backward(P, cache, dlogits):
+    X, win1, z1, a1, win2, z2, a2, a2f, z3, fcat, m, zh, h, mask = cache
+    N = X.shape[0] * 16
+    G = {'B': h.T @ dlogits, 'd': dlogits.sum(0)}
+    dh = dlogits @ P['B'].T
+    if mask is not None:
+        dh = dh * mask
+    dzh = dh * (zh > 0)
+    G['A'], G['c'] = m.T @ dzh, dzh.sum(0)
+    dm = dzh @ P['A'].T
+    G['Wt'] = fcat.T @ dm
+    df = (dm @ P['Wt'].T).reshape(N, 32)
+    dz3 = df * (z3 > 0)
+    G['W3'], G['b3'] = dz3.T @ a2f, dz3.sum(0)
+    da2 = (dz3 @ P['W3']).reshape(N, 8, 3, 3).transpose(0, 2, 3, 1).reshape(N * 9, 8)
+    dz2 = da2 * (z2 > 0)
+    G['W2'], G['b2'] = dz2.T @ win2, dz2.sum(0)
+    dwin2 = (dz2 @ P['W2']).reshape(N, 3, 3, 8, 3, 3)
+    da1 = np.zeros((N, 8, 5, 5), dtype=F32)
+    for kh in range(3):
+        for kw in range(3):
+            da1[:, :, kh:kh + 3, kw:kw + 3] += dwin2[:, :, :, :, kh, kw].transpose(0, 3, 1, 2)
+    dz1 = da1.transpose(0, 2, 3, 1).reshape(N * 25, 8) * (z1 > 0)
+    G['W1'], G['b1'] = dz1.T @ win1, dz1.sum(0)
+    return G
+
+
+def augment(imgs, rng, shift):
+    B = imgs.shape[0]
+    pad = np.pad(imgs, ((0, 0), (shift, shift), (shift, shift)))
+    dx = rng.integers(0, 2 * shift + 1, B)
+    dy = rng.integers(0, 2 * shift + 1, B)
+    return np.stack([pad[i, dy[i]:dy[i] + 28, dx[i]:dx[i] + 28] for i in range(B)])
+
+
+def evaluate(P, imgs, labels, bs=500):
+    ok = 0
+    for i in range(0, len(imgs), bs):
+        lg, _ = forward(P, cells(imgs[i:i + bs].astype(F32) / 255), keep_cache=False)
+        ok += (lg.argmax(1) == labels[i:i + bs]).sum()
+    return ok / len(imgs)
+
+
+def train(X, y, nval, epochs, H, bs, lr0, wd, shift, drop, seed):
+    rng = np.random.default_rng(seed)
+    perm = np.random.default_rng(123).permutation(len(X))
+    X, y = X[perm], y[perm]
+    Xva, yva, Xtr, ytr = X[:nval], y[:nval], X[nval:], y[nval:]
+    P = init_params(H, rng)
+    M = {k: np.zeros_like(v) for k, v in P.items()}
+    V = {k: np.zeros_like(v) for k, v in P.items()}
+    nb = len(Xtr) // bs
+    total, step, t0 = epochs * nb, 0, time.time()
+    for ep in range(epochs):
+        idx = rng.permutation(len(Xtr))
+        tl = 0.0
+        for bi in range(nb):
+            ii = idx[bi * bs:(bi + 1) * bs]
+            Xb = cells(augment(Xtr[ii], rng, shift).astype(F32) / 255)
+            yb = ytr[ii]
+            lg, cache = forward(P, Xb, drop, rng)
+            lg = lg - lg.max(1, keepdims=True)
+            p = np.exp(lg)
+            p /= p.sum(1, keepdims=True)
+            tl += -np.log(p[np.arange(len(ii)), yb] + 1e-9).mean()
+            dl = p
+            dl[np.arange(len(ii)), yb] -= 1
+            G = backward(P, cache, (dl / len(ii)).astype(F32))
+            step += 1
+            lr = lr0 * 0.5 * (1 + np.cos(np.pi * step / total))
+            for k in P:
+                g = G[k] + (wd * P[k] if k in ('W1', 'W2', 'W3', 'Wt', 'A', 'B') else 0)
+                M[k] = 0.9 * M[k] + 0.1 * g
+                V[k] = 0.999 * V[k] + 0.001 * g * g
+                P[k] = (P[k] - lr * (M[k] / (1 - 0.9 ** step)) /
+                        (np.sqrt(V[k] / (1 - 0.999 ** step)) + 1e-8)).astype(F32)
+        va = evaluate(P, Xva, yva) if nval else float('nan')
+        print(f'epoch {ep + 1}/{epochs} loss {tl / nb:.4f} '
+              f'train {evaluate(P, Xtr[:3000], ytr[:3000]):.4f} val {va:.4f} {time.time() - t0:.0f}s', flush=True)
+    return P
+
+PATH = [(r, c) for r in range(4) for c in (range(4) if r % 2 == 0 else range(3, -1, -1))]
+MOVE = {(-1, 0): 10, (1, 0): 11, (0, -1): 12, (0, 1): 13}
+
+
+def fmt_num(x):
+    s = format(float(x), '.3g')
+    if s.startswith('0.'):
+        s = s[1:]
+    elif s.startswith('-0.'):
+        s = '-' + s[2:]
+    return s
+
+
+def fmt_matrix(a):
+    a = np.atleast_2d(np.asarray(a, dtype=F32))
+    return '\n'.join(' '.join(fmt_num(x) for x in row) for row in a)
+
+
+def build_fly(P):
+    lines = ['FLY1']
+    cnn = [('0.weight', P['W1'].reshape(8, 9)), ('0.bias', P['b1'].reshape(1, 8)),
+           ('2.weight', P['W2'].reshape(8, 72)), ('2.bias', P['b2'].reshape(1, 8)),
+           ('5.weight', P['W3']), ('5.bias', P['b3'].reshape(1, 32))]
+    for name, a in cnn:
+        lines += ['cnn ' + name, fmt_matrix(a)]
+    lines.append('program')
+
+    cmds = []
+
+    def emit(s):
+        cmds.append(s)
+        return len(cmds) + 1
+
+    def op(name, *args):
+        return emit(' '.join(map(str, (name, *args))))
+
+    def const(a):
+        a = np.atleast_2d(np.asarray(a, dtype=F32))
+        return emit(f'const {a.shape[0]} {a.shape[1]}\n' + fmt_matrix(a))
+
+    Wt = P['Wt'].reshape(16, 32, 96)
+    m = op('subarray', 0, 0, 1, 0, 96)
+    p = op('subarray', 0, 0, 1, 96, 112)
+    acc = None
+    for t, (r, c) in enumerate(PATH):
+        g = op('subarray', 0, 0, 1, 96 + t, 97 + t)
+        e = op('prod', op('mul', 1, const(Wt[r * 4 + c])), g)
+        acc = e if acc is None else op('add', acc, e)
+    mnew = op('add', m, acc)
+    pnext = op('mul', p, const(np.eye(16, k=1)))
+    h = op('relu', op('add', op('mul', mnew, const(P['A'])), const(P['c'])))
+    y = op('add', op('mul', h, const(P['B'])), const(P['d']))
+    yg = op('prod', y, op('subarray', 0, 0, 1, 111, 112))
+    tab = np.zeros((16, 6), dtype=F32)
+    for t in range(15):
+        tab[t, MOVE[(PATH[t + 1][0] - PATH[t][0], PATH[t + 1][1] - PATH[t][1])] - 10] = 1
+    tab[15, :] = -1e4
+    scores = op('concat', yg, op('mul', p, const(tab)))
+    zero = const([[0.0]])
+    op('concat', mnew, pnext)
+    op('add', scores, zero)
+    lines += ['\n'.join(cmds)]
+    return ('\n'.join(lines) + '\n').encode('ascii')
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--data', default='train.npz')
+    ap.add_argument('--out', default='model.fly')
+    ap.add_argument('--epochs', type=int, default=40)
+    ap.add_argument('--H', type=int, default=256)
+    ap.add_argument('--bs', type=int, default=128)
+    ap.add_argument('--lr', type=float, default=2e-3)
+    ap.add_argument('--wd', type=float, default=1e-4)
+    ap.add_argument('--shift', type=int, default=2)
+    ap.add_argument('--drop', type=float, default=0.2)
+    ap.add_argument('--val', type=int, default=3000, help='размер отложенной выборки (0 = обучать на всём)')
+    ap.add_argument('--seed', type=int, default=0)
+    ap.add_argument('--check', action='store_true', help='проверить файл fly_emulator.py')
+    a = ap.parse_args()
+
+    d = np.load(a.data)
+    P = train(d['images'], d['labels'], a.val, a.epochs, a.H, a.bs, a.lr, a.wd, a.shift, a.drop, a.seed)
+    data = build_fly(P)
+    with open(a.out, 'wb') as fh:
+        fh.write(data)
+    print(f'saved {a.out}: {len(data)} bytes')
+
+    if a.check:
+        from fly_emulator import Model
+        model = Model(data)
+        print('emulator stats:', model.program.stats)
+        n = 2000
+        ok = sum(model.episode(d['images'][i], i)['prediction'] == d['labels'][i] for i in range(n))
+        print(f'emulator accuracy on first {n} train images: {ok / n:.4f}')
+
+
+if __name__ == '__main__':
+    main()
