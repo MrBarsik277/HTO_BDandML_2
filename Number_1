@@ -1,34 +1,27 @@
-n = int(input())
-d = list(map(int, input().split()))
-a = list(map(int, input().split()))
-p = list(map(int, input().split()))
+import sys
+import math
 
-m = len(a)
+input = sys.stdin.readline
 
-strides = [1] * n
-for i in range(n - 2, -1, -1):
-    strides[i] = strides[i + 1] * d[i + 1]
+k = int(input())
+c = list(map(int, input().split()))
 
-dims = [d[x - 1] for x in p]
+n = sum(c)
 
-active = [i for i in range(n) if dims[i] > 1]
+x = [math.sqrt(v / (n - v)) for v in c]
 
-coords = [0] * n
+out = []
 
-idx = 0
+for i in range(k):
+xi = x[i]
+row = []
 
-ans = []
+for j in range(k):
+if i == j:
+row.append("1.0")
+else:
+row.append(f"{-xi * x[j]:.10f}")
 
-for _ in range(m):
-    ans.append(str(a[idx]))
+out.append(" ".join(row))
 
-    for k in reversed(active):
-        if coords[k] + 1 < dims[k]:
-            coords[k] += 1
-            idx += strides[p[k] - 1]
-            break
-        else:
-            idx -= (dims[k] - 1) * strides[p[k] - 1]
-            coords[k] = 0
-
-print(' '.join(ans))
+sys.stdout.write("\n".join(out))
