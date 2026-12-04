@@ -1,0 +1,267 @@
+import os
+import json
+import warnings
+import numpy as np
+import pandas as pd
+import optuna
+
+from catboost import CatBoostRegressor
+from sklearn.model_selection import KFold
+from sklearn.metrics import mean_squared_log_error
+
+warnings.filterwarnings("ignore")
+
+# ============================================================
+# НАСТРОЙКИ
+# ============================================================
+SEED = 42
+N_FOLDS = 5
+N_TRIALS = 40          # Количество наборов параметров для проверки
+ITERATIONS = 10000
+EARLY_STOPPING = 500
+
+TRAIN_FILE = "train.csv"
+TEST_FILE = "test.csv"
+TARGET = "yield_t_ha"
+
+
+def rmsle(y_true, y_pred):
+    y_true = np.maximum(np.asarray(y_true, dtype=float), 0)
+    y_pred = np.maximum(np.asarray(y_pred, dtype=float), 0)
+    return np.sqrt(mean_squared_log_error(y_true, y_pred))
+
+def load_data():
+    if not os.path.exists(TRAIN_FILE) or not os.path.exists(TEST_FILE):
+        raise FileNotFoundError(
+            f"В папке со скриптом должны находиться {TRAIN_FILE} и {TEST_FILE}."
+        )
+
+    train = pd.read_csv(TRAIN_FILE)
+    test = pd.read_csv(TEST_FILE)
+
+    if TARGET not in train.columns:
+        raise ValueError(f"В train.csv не найден целевой столбец '{TARGET}'.")
+
+    y = train[TARGET].astype(float).to_numpy()
+    X = train.drop(columns=[TARGET]).copy()
+    X_test = test.copy()
+
+    # Приводим категориальные признаки к строкам и одинаково обрабатываем пропуски.
+    cat_features = X.select_dtypes(include=["object", "category"]).columns.tolist()
+
+    for col in cat_features:
+        X[col] = X[col].fillna("Unknown").astype(str)
+        X_test[col] = X_test[col].fillna("Unknown").astype(str)
+
+    # Защита от несовпадения набора/порядка колонок.
+    missing_cols = [col for col in X.columns if col not in X_test.columns]
+    extra_cols = [col for col in X_test.columns if col not in X.columns]
+    if missing_cols or extra_cols:
+        raise ValueError(
+            f"Колонки train/test не совпадают. "
+            f"Нет в test: {missing_cols}; лишние в test: {extra_cols}"
+        )
+    X_test = X_test[X.columns]
+
+    if np.any(y < 0):
+        print("Внимание: в target есть отрицательные значения; для обучения они будут ограничены нулём.")
+
+    y_log = np.log1p(np.maximum(y, 0))
+
+    return X, X_test, y, y_log, cat_features
+
+
+def make_model(params, seed, verbose=False):
+    model_params = {
+        "iterations": ITERATIONS,
+        "depth": params["depth"],
+        "learning_rate": params["learning_rate"],
+        "loss_function": "RMSE",
+        "eval_metric": "RMSE",
+        "l2_leaf_reg": params["l2_leaf_reg"],
+        "random_strength": params["random_strength"],
+        "border_count": params["border_count"],
+        "bootstrap_type": params["bootstrap_type"],
+        "leaf_estimation_iterations": params["leaf_estimation_iterations"],
+        "random_seed": seed,
+        "verbose": 200 if verbose else False,
+        "allow_writing_files": False,
+        "thread_count": -1
+    }
+
+    # Эти параметры взаимоисключающие: каждый зависит от типа bootstrap.
+    if params["bootstrap_type"] == "Bayesian":
+        model_params["bagging_temperature"] = params["bagging_temperature"]
+    else:
+        model_params["subsample"] = params["subsample"]
+
+    return CatBoostRegressor(**model_params)
+
+
+def objective(trial, X, y, y_log, cat_features, splits):
+    # Пространство поиска сосредоточено около уже найденной удачной конфигурации:
+    # depth=5, learning_rate=0.03, L2=5, random_strength=3.
+    params = {
+        "depth": trial.suggest_int("depth", 4, 7),
+        "learning_rate": trial.suggest_float("learning_rate", 0.015, 0.06, log=True),
+        "l2_leaf_reg": trial.suggest_float("l2_leaf_reg", 2.0, 12.0, log=True),
+        "random_strength": trial.suggest_float("random_strength", 0.5, 6.0),
+        "border_count": trial.suggest_categorical("border_count", [64, 128, 254]),
+        "bootstrap_type": trial.suggest_categorical(
+            "bootstrap_type", ["Bayesian", "Bernoulli"]
+        ),
+        "leaf_estimation_iterations": trial.suggest_int(
+            "leaf_estimation_iterations", 1, 5
+        ),
+    }
+
+    if params["bootstrap_type"] == "Bayesian":
+        params["bagging_temperature"] = trial.suggest_float(
+            "bagging_temperature", 0.0, 5.0
+        )
+    else:
+        params["subsample"] = trial.suggest_float("subsample", 0.65, 1.0)
+
+    oof = np.zeros(len(X), dtype=float)
+    fold_scores = []
+
+    for fold, (train_idx, valid_idx) in enumerate(splits, 1):
+        model = make_model(params, SEED + fold, verbose=False)
+
+        model.fit(
+            X.iloc[train_idx],
+            y_log[train_idx],
+            cat_features=cat_features,
+            eval_set=(X.iloc[valid_idx], y_log[valid_idx]),
+            early_stopping_rounds=EARLY_STOPPING,
+            verbose=False
+        )
+
+        pred_log = model.predict(X.iloc[valid_idx])
+        pred = np.maximum(np.expm1(pred_log), 0)
+        oof[valid_idx] = pred
+        fold_scores.append(rmsle(y[valid_idx], pred))
+
+    score = rmsle(y, oof)
+
+    trial.set_user_attr("fold_scores", [float(x) for x in fold_scores])
+    return score
+
+
+def train_final_model(X, X_test, y, y_log, cat_features, best_params):
+    kf = KFold(n_splits=N_FOLDS, shuffle=True, random_state=SEED)
+
+    oof = np.zeros(len(X), dtype=float)
+    test_predictions = np.zeros(len(X_test), dtype=float)
+    best_iterations = []
+    fold_scores = []
+
+    print("\n" + "=" * 65)
+    print("ФИНАЛЬНОЕ ОБУЧЕНИЕ С ЛУЧШИМИ ПАРАМЕТРАМИ OPTUNA")
+    print("=" * 65)
+    print(json.dumps(best_params, indent=4, ensure_ascii=False))
+
+    for fold, (train_idx, valid_idx) in enumerate(kf.split(X), 1):
+        print(f"\n========== FOLD {fold}/{N_FOLDS} ==========")
+
+        model = make_model(best_params, SEED + fold, verbose=True)
+
+        model.fit(
+            X.iloc[train_idx],
+            y_log[train_idx],
+            cat_features=cat_features,
+            eval_set=(X.iloc[valid_idx], y_log[valid_idx]),
+            early_stopping_rounds=EARLY_STOPPING,
+            verbose=200
+        )
+
+        valid_pred = np.maximum(np.expm1(model.predict(X.iloc[valid_idx])), 0)
+        oof[valid_idx] = valid_pred
+
+        score = rmsle(y[valid_idx], valid_pred)
+        fold_scores.append(score)
+        best_iterations.append(model.get_best_iteration() + 1)
+
+        print(f"Fold {fold} RMSLE: {score:.6f}")
+        print(f"Best iteration: {best_iterations[-1]}")
+
+        test_pred = np.maximum(np.expm1(model.predict(X_test)), 0)
+        test_predictions += test_pred / N_FOLDS
+
+    print("\n" + "=" * 65)
+    print("FINAL CROSS-VALIDATION RESULTS")
+    print("=" * 65)
+    print(f"OOF RMSLE: {rmsle(y, oof):.6f}")
+    print(f"Средний RMSLE по фолдам: {np.mean(fold_scores):.6f}")
+    print(f"Fold best iterations: {best_iterations}")
+    print(f"Mean best iteration: {np.mean(best_iterations):.1f}")
+
+    submission = pd.DataFrame({TARGET: np.maximum(test_predictions, 0)})
+    submission.to_csv("submission.csv", index=False)
+
+    print("\nФайл submission.csv успешно создан!")
+    print(submission.head(10))
+    print(f"Количество предсказаний: {len(submission)}")
+    print(f"Min prediction: {submission[TARGET].min():.4f}")
+    print(f"Max prediction: {submission[TARGET].max():.4f}")
+    print(f"Mean prediction: {submission[TARGET].mean():.4f}")
+
+
+def main():
+    print("=" * 65)
+    print("CROP YIELD — CATBOOST + OPTUNA (CPU)")
+    print("=" * 65)
+
+    X, X_test, y, y_log, cat_features = load_data()
+
+    print(f"Train: {X.shape}")
+    print(f"Test:  {X_test.shape}")
+    print(f"Категориальные признаки: {cat_features}")
+    print(f"Средняя урожайность: {y.mean():.3f}")
+    print(f"Медианная урожайность: {np.median(y):.3f}")
+    print(f"\nЗапускаем Optuna: {N_TRIALS} trials × {N_FOLDS} folds")
+    print("Во время подбора test.csv не используется.")
+
+    kf = KFold(n_splits=N_FOLDS, shuffle=True, random_state=SEED)
+    splits = list(kf.split(X))
+
+    study = optuna.create_study(
+        study_name="catboost_crop_yield",
+        direction="minimize",
+        storage="sqlite:///catboost_optuna.db",
+        load_if_exists=True,
+        sampler=optuna.samplers.TPESampler(seed=SEED)
+    )
+
+    study.optimize(
+        lambda trial: objective(
+            trial, X, y, y_log, cat_features, splits
+        ),
+        n_trials=N_TRIALS,
+        gc_after_trial=True,
+        show_progress_bar=True
+    )
+
+    print("\n" + "=" * 65)
+    print("OPTUNA RESULTS")
+    print("=" * 65)
+    print(f"Завершено trials: {len(study.trials)}")
+    print(f"Лучший CV RMSLE: {study.best_value:.6f}")
+    print("Лучшие параметры:")
+    print(json.dumps(study.best_params, indent=4, ensure_ascii=False))
+
+    with open("best_params.json", "w", encoding="utf-8") as f:
+        json.dump(
+            {"best_rmsle": study.best_value, "params": study.best_params},
+            f,
+            indent=4,
+            ensure_ascii=False
+        )
+
+    train_final_model(
+        X, X_test, y, y_log, cat_features, study.best_params
+    )
+
+
+if __name__ == "__main__":
+    main()
